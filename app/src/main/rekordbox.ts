@@ -613,7 +613,7 @@ export type CueChangeResult = { removed: CueRow[]; added: CueRow[] };
 
 const stampNow = (): string => new Date().toISOString().replace("T", " ").replace("Z", " +00:00");
 
-// The row Rekordbox itself writes for a new cue at this time (on its clock).
+// A new cue row at this time (on Rekordbox's clock). `changeCues` gives it its update number.
 export function newCueRow(content: { id: string; uuid: string }, ms: number, kind: number): CueRow {
 	const at = stampNow();
 	const row: CueRow = Object.fromEntries(CUE_COLUMNS.map((c) => [c, null]));
@@ -688,8 +688,15 @@ export function changeCues(bin: string, dbPath: string, job: CueChangeJob): CueC
 		// Stops here, before anything is changed, when the table is not the one we know.
 		"create temp table dj_check (ok integer, constraint cue_table_changed check (ok));",
 		`insert into dj_check select (select group_concat(name, ',') from (select name from pragma_table_info('djmdCue') order by cid)) = ${sqlValue(CUE_COLUMNS.join(","))};`,
+		"insert into dj_check select (select count(*) from pragma_table_info('djmdContent') where name in ('updated_at', 'rb_local_usn')) = 2;",
+		"insert into dj_check select exists (select 1 from agentRegistry where registry_id = 'localUpdateCount');",
 		"BEGIN IMMEDIATE;",
+		// Rekordbox only picks up a change (and its USB export only re-copies a track) when the
+		// rows carry the next local update number, as its own edits do.
+		"create temp table dj_usn as select cast(int_1 as integer) + 1 as n from agentRegistry where registry_id = 'localUpdateCount';",
 	];
+	const usn = "(select n from dj_usn)";
+	const at = sqlValue(stampNow());
 	if (going.length) {
 		const where = `ContentID = ${content} and (${going.join(" or ")})`;
 		lines.push(`select 'DJ:removed:' || ${whole} from djmdCue where ${where};`, `delete from djmdCue where ${where};`);
@@ -697,15 +704,22 @@ export function changeCues(bin: string, dbPath: string, job: CueChangeJob): CueC
 	for (const row of job.insert) {
 		const kind = row["Kind"];
 		const free = typeof kind === "number" && kind > 0 ? ` and not exists (select 1 from djmdCue where ContentID = ${content} and Kind = ${sqlValue(kind)} and ${live})` : "";
-		lines.push(`insert into djmdCue (${cols}) select ${CUE_COLUMNS.map((c) => sqlValue(row[c])).join(", ")} where not exists (select 1 from djmdCue where ID = ${sqlValue(row["ID"])})${free};`);
+		const values = CUE_COLUMNS.map((c) => (c === "rb_local_usn" ? usn : c === "updated_at" ? at : sqlValue(row[c])));
+		lines.push(`insert into djmdCue (${cols}) select ${values.join(", ")} where not exists (select 1 from djmdCue where ID = ${sqlValue(row["ID"])})${free};`);
 	}
 	if (job.insert.length) lines.push(`select 'DJ:added:' || ${whole} from djmdCue where ContentID = ${content} and ID in (${job.insert.map((r) => sqlValue(r["ID"])).join(", ")});`);
+	if (going.length || job.insert.length) {
+		lines.push(
+			`update djmdContent set updated_at = ${at}, rb_local_usn = ${usn} where ID = ${content};`,
+			`update agentRegistry set int_1 = ${usn}, updated_at = ${at} where registry_id = 'localUpdateCount';`,
+		);
+	}
 	lines.push("COMMIT;");
 
 	const r = spawnSync(bin, ["-batch", "-bail", dbPath], { input: lines.join("\n"), encoding: "utf8", maxBuffer: 1 << 26 });
 	if (r.status !== 0) {
 		const said = (r.stderr || String(r.error ?? "")).trim();
-		if (/cue_table_changed/.test(said)) throw new Error("This version of Rekordbox is not supported for changing cues yet");
+		if (/cue_table_changed|no such table/.test(said)) throw new Error("This version of Rekordbox is not supported for changing cues yet");
 		if (/locked|busy/i.test(said)) throw new Error("Rekordbox is busy with its library. Try again in a moment");
 		throw new Error(`Rekordbox's database could not be changed: ${said.split("\n").pop()}`);
 	}
